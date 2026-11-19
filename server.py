@@ -147,7 +147,7 @@ def seed_admin():
 
 
 def _empty_settings():
-    return {"contactUrl": "", "signupUrl": "", "telegramUrl": ""}
+    return {"contactUrl": "", "signupUrl": "", "telegramUrl": "", "exnovaUrl": ""}
 
 
 def _load_settings():
@@ -164,6 +164,7 @@ def _load_settings():
         "contactUrl": str(data.get("contactUrl") or "").strip(),
         "signupUrl": str(data.get("signupUrl") or data.get("iqOptionUrl") or "").strip(),
         "telegramUrl": str(data.get("telegramUrl") or "").strip(),
+        "exnovaUrl": str(data.get("exnovaUrl") or "").strip(),
     }
 
 
@@ -546,6 +547,8 @@ class Handler(BaseHTTPRequestHandler):
                 settings["signupUrl"] = _normalize_url(body.get("signupUrl") or body.get("iqOptionUrl") or "")
             if "telegramUrl" in body:
                 settings["telegramUrl"] = _normalize_url(body.get("telegramUrl") or "")
+            if "exnovaUrl" in body:
+                settings["exnovaUrl"] = _normalize_url(body.get("exnovaUrl") or "")
             _save_settings(settings)
             persist()
         self._json(200, settings)
