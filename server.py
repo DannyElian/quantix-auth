@@ -20,6 +20,7 @@ DATA = os.path.join(ROOT, "data")
 DB_PATH = os.path.join(DATA, "users.sqlite")
 SECRET_PATH = os.path.join(DATA, "jwt.secret")
 SETTINGS_PATH = os.path.join(DATA, "settings.json")
+ACTIVITY_PATH = os.path.join(DATA, "activity.json")
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 ADMIN_USER = os.environ.get("ADMIN_USERNAME", "admin")
@@ -171,6 +172,24 @@ def _load_settings():
 def _save_settings(settings):
     with open(SETTINGS_PATH, "w") as f:
         json.dump(settings, f)
+
+
+def _load_activity():
+    if not os.path.isfile(ACTIVITY_PATH):
+        return []
+    try:
+        with open(ACTIVITY_PATH) as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    return data
+
+
+def _save_activity(events):
+    with open(ACTIVITY_PATH, "w") as f:
+        json.dump(events[:2000], f)
 
 
 def _gh_headers():
@@ -328,7 +347,7 @@ def _snapshot():
     if os.path.isfile(SECRET_PATH):
         with open(SECRET_PATH) as f:
             secret = f.read().strip()
-    return {"users": users, "settings": _load_settings(), "secret": secret}
+    return {"users": users, "settings": _load_settings(), "activity": _load_activity(), "secret": secret}
 
 
 def _apply_snapshot(data):
@@ -339,6 +358,9 @@ def _apply_snapshot(data):
         with open(SECRET_PATH, "w") as f:
             f.write(secret)
     _save_settings(settings)
+    activity = data.get("activity")
+    if isinstance(activity, list):
+        _save_activity(activity)
     conn = db()
     conn.execute("DELETE FROM users")
     for user in users:
@@ -488,6 +510,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, {"user": user_public(row)})
             return
+        if path == "/admin/activity":
+            if self._require_owner() is None:
+                self._json(403, {"error": "Solo un propietario puede ver el reporte."})
+                return
+            self._json(200, {"events": _load_activity()})
+            return
         if path == "/admin/users":
             actor = self._require_staff()
             if actor is None:
@@ -517,6 +545,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/auth/login":
             self._login(body)
+            return
+        if path == "/activity":
+            self._log_activity(body)
             return
         if path == "/admin/users":
             self._create(body)
@@ -695,6 +726,45 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             persist()
         self._json(200, {"ok": True})
+
+    def _log_activity(self, body):
+        row = self._require_user()
+        if row is None:
+            self._json(401, {"error": "Sesión caducada. Vuelve a iniciar sesión."})
+            return
+        symbol = str(body.get("symbol") or "").strip().upper()[:24]
+        if not symbol:
+            self._json(400, {"error": "Falta el mercado."})
+            return
+        direction = str(body.get("direction") or "").strip().lower()
+        if direction not in ("up", "down", "unconfirmed"):
+            direction = "unconfirmed"
+        try:
+            minutes = int(body.get("minutes") or 1)
+        except Exception:
+            minutes = 1
+        minutes = max(1, min(5, minutes))
+        score = body.get("score")
+        try:
+            score = None if score is None or score == "" else int(score)
+        except Exception:
+            score = None
+        event = {
+            "id": uuid.uuid4().hex,
+            "username": row["username"],
+            "symbol": symbol,
+            "name": str(body.get("name") or symbol).strip()[:80],
+            "minutes": minutes,
+            "direction": direction,
+            "confirmed": bool(body.get("confirmed")),
+            "score": score,
+            "at": str(body.get("at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+        }
+        with _lock:
+            events = [event] + _load_activity()
+            _save_activity(events)
+            persist()
+        self._json(201, {"ok": True})
 
     def _login(self, body):
         username = (body.get("username") or "").strip()
