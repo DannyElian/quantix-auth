@@ -3,6 +3,7 @@
 from __future__ import print_function
 
 import base64
+import calendar
 import hashlib
 import hmac
 import json
@@ -21,6 +22,9 @@ DB_PATH = os.path.join(DATA, "users.sqlite")
 SECRET_PATH = os.path.join(DATA, "jwt.secret")
 SETTINGS_PATH = os.path.join(DATA, "settings.json")
 ACTIVITY_PATH = os.path.join(DATA, "activity.json")
+QUOTA_PATH = os.path.join(DATA, "quota.json")
+QUOTA_WINDOW = 24 * 60 * 60
+QUOTA_LIMIT = 5
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 ADMIN_USER = os.environ.get("ADMIN_USERNAME", "admin")
@@ -63,6 +67,8 @@ def _ensure_files():
         conn.execute("ALTER TABLE users ADD COLUMN parent TEXT NOT NULL DEFAULT ''")
     if "portfolio" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN portfolio TEXT NOT NULL DEFAULT ''")
+    if "plan" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'elite'")
     conn.commit()
     conn.close()
 
@@ -129,8 +135,8 @@ def seed_admin():
                 salt = uuid.uuid4().hex
                 conn.execute(
                     """
-                    INSERT INTO users (username, email, salt, hash, is_admin, active, verified, role, parent, portfolio)
-                    VALUES (?, ?, ?, ?, 1, 1, 1, 'owner', '', '10000.00')
+                    INSERT INTO users (username, email, salt, hash, is_admin, active, verified, role, parent, portfolio, plan)
+                    VALUES (?, ?, ?, ?, 1, 1, 1, 'owner', '', '10000.00', 'elite')
                     """,
                     (ADMIN_USER, ADMIN_EMAIL, salt, _hash_password(ADMIN_PASS, salt)),
                 )
@@ -271,6 +277,77 @@ def _rename_user(conn, old_name, new_name):
     return new_name
 
 
+def _normalize_plan(plan, default="inicial"):
+    value = str(plan or default).strip().lower()
+    if value in ("inicial", "elite"):
+        return value
+    raise ValueError("La modalidad no es válida.")
+
+
+def _plan_of(row):
+    if row is None:
+        return "elite"
+    if _is_founder(row["username"]):
+        return "elite"
+    plan = str(_row_get(row, "plan") or "elite").strip().lower()
+    return plan if plan in ("inicial", "elite") else "elite"
+
+
+def _load_quota():
+    if not os.path.isfile(QUOTA_PATH):
+        return {}
+    try:
+        with open(QUOTA_PATH) as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_quota(data):
+    with open(QUOTA_PATH, "w") as f:
+        json.dump(data, f)
+
+
+def _stamp_epoch(text):
+    raw = str(text).strip().replace("Z", "")
+    if "." in raw:
+        raw = raw.split(".", 1)[0]
+    return calendar.timegm(time.strptime(raw, "%Y-%m-%dT%H:%M:%S"))
+
+
+def _iso(epoch):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def _quota_recent(username, now):
+    recent = []
+    for item in _load_quota().get(username.lower()) or []:
+        try:
+            stamp = _stamp_epoch(item)
+        except Exception:
+            continue
+        if now - stamp < QUOTA_WINDOW:
+            recent.append(stamp)
+    recent.sort()
+    return recent
+
+
+def _save_user_quota(username, stamps):
+    data = _load_quota()
+    data[username.lower()] = [_iso(stamp) for stamp in stamps]
+    _save_quota(data)
+
+
+def _rename_quota(old_name, new_name):
+    data = _load_quota()
+    stamps = data.pop(old_name.lower(), None)
+    if stamps is None:
+        return
+    data[new_name.lower()] = stamps
+    _save_quota(data)
+
+
 def _normalize_portfolio(value):
     if value is None:
         return None
@@ -293,10 +370,13 @@ def _insert_user(conn, user):
     elif role not in ("owner", "partner", "user"):
         role = "owner" if int(user.get("is_admin") or 0) else "user"
     staff = 1 if role in ("owner", "partner") else 0
+    plan = "elite" if _is_founder(user.get("username")) else str(user.get("plan") or "elite").strip().lower()
+    if plan not in ("inicial", "elite"):
+        plan = "elite"
     conn.execute(
         """
-        INSERT INTO users (username, email, salt, hash, is_admin, active, verified, role, parent, portfolio)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO users (username, email, salt, hash, is_admin, active, verified, role, parent, portfolio, plan)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             user["username"],
@@ -309,6 +389,7 @@ def _insert_user(conn, user):
             role,
             str(user.get("parent") or ""),
             str(user.get("portfolio") or ""),
+            plan,
         ),
     )
 
@@ -347,7 +428,13 @@ def _snapshot():
     if os.path.isfile(SECRET_PATH):
         with open(SECRET_PATH) as f:
             secret = f.read().strip()
-    return {"users": users, "settings": _load_settings(), "activity": _load_activity(), "secret": secret}
+    return {
+        "users": users,
+        "settings": _load_settings(),
+        "activity": _load_activity(),
+        "quota": _load_quota(),
+        "secret": secret,
+    }
 
 
 def _apply_snapshot(data):
@@ -361,6 +448,9 @@ def _apply_snapshot(data):
     activity = data.get("activity")
     if isinstance(activity, list):
         _save_activity(activity)
+    quota = data.get("quota")
+    if isinstance(quota, dict):
+        _save_quota(quota)
     conn = db()
     conn.execute("DELETE FROM users")
     for user in users:
@@ -425,6 +515,7 @@ def user_public(row):
         "role": role,
         "parent": str(_row_get(row, "parent") or ""),
         "portfolio": str(_row_get(row, "portfolio") or ""),
+        "plan": _plan_of(row),
         "founder": _is_founder(row["username"]),
     }
 
@@ -549,6 +640,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/activity":
             self._log_activity(body)
             return
+        if path == "/signals/use":
+            self._use_signal()
+            return
         if path == "/admin/users":
             self._create(body)
             return
@@ -664,6 +758,19 @@ class Handler(BaseHTTPRequestHandler):
                 values.append(role)
                 fields.append("is_admin = ?")
                 values.append(1 if role in ("owner", "partner") else 0)
+            if "plan" in body:
+                if not _can_manage(actor, target):
+                    conn.close()
+                    self._json(403, {"error": "No puedes cambiar la modalidad de esa cuenta."})
+                    return
+                try:
+                    plan = _normalize_plan(body.get("plan"))
+                except ValueError as exc:
+                    conn.close()
+                    self._json(400, {"error": str(exc)})
+                    return
+                fields.append("plan = ?")
+                values.append(plan)
             if not fields and new_name is None:
                 conn.close()
                 self._json(400, {"error": "Usuario o estado no válido."})
@@ -678,6 +785,7 @@ class Handler(BaseHTTPRequestHandler):
             if new_name is not None:
                 try:
                     lookup = _rename_user(conn, target["username"], new_name)
+                    _rename_quota(target["username"], lookup)
                 except ValueError as exc:
                     conn.close()
                     self._json(409 if "ya existe" in str(exc) else 400, {"error": str(exc)})
@@ -766,6 +874,33 @@ class Handler(BaseHTTPRequestHandler):
             persist()
         self._json(201, {"ok": True})
 
+    def _use_signal(self):
+        row = self._require_user()
+        if row is None:
+            self._json(401, {"error": "Sesión caducada. Vuelve a iniciar sesión."})
+            return
+        plan = _plan_of(row)
+        if plan != "inicial":
+            self._json(200, {"ok": True, "plan": plan, "limited": False})
+            return
+        now = time.time()
+        with _lock:
+            recent = _quota_recent(row["username"], now)
+            if len(recent) >= QUOTA_LIMIT:
+                self._json(
+                    429,
+                    {
+                        "error": "Alcanzaste las 5 señales de tu modalidad Inicial.",
+                        "retryAt": _iso(recent[0] + QUOTA_WINDOW),
+                        "plan": "inicial",
+                    },
+                )
+                return
+            recent.append(now)
+            _save_user_quota(row["username"], recent)
+            persist()
+        self._json(200, {"ok": True, "plan": "inicial", "limited": True, "remaining": QUOTA_LIMIT - len(recent)})
+
     def _login(self, body):
         username = (body.get("username") or "").strip()
         password = body.get("password") or ""
@@ -805,6 +940,7 @@ class Handler(BaseHTTPRequestHandler):
                 role = _normalize_role(body.get("role") or "user")
             else:
                 role = "user"
+            plan = _normalize_plan(body.get("plan") or "inicial")
         except ValueError as exc:
             self._json(400, {"error": str(exc)})
             return
@@ -825,10 +961,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             conn.execute(
                 """
-                INSERT INTO users (username, email, salt, hash, is_admin, active, verified, role, parent, portfolio)
-                VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?)
+                INSERT INTO users (username, email, salt, hash, is_admin, active, verified, role, parent, portfolio, plan)
+                VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?)
                 """,
-                (username, email, salt, _hash_password(password, salt), staff, role, parent, portfolio or ""),
+                (username, email, salt, _hash_password(password, salt), staff, role, parent, portfolio or "", plan),
             )
             conn.commit()
             row = conn.execute(
