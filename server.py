@@ -24,7 +24,7 @@ SETTINGS_PATH = os.path.join(DATA, "settings.json")
 ACTIVITY_PATH = os.path.join(DATA, "activity.json")
 QUOTA_PATH = os.path.join(DATA, "quota.json")
 QUOTA_WINDOW = 24 * 60 * 60
-QUOTA_LIMIT = 5
+DEFAULT_SIGNAL_LIMIT = 10
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8787"))
 ADMIN_USER = os.environ.get("ADMIN_USERNAME", "admin")
@@ -69,6 +69,8 @@ def _ensure_files():
         conn.execute("ALTER TABLE users ADD COLUMN portfolio TEXT NOT NULL DEFAULT ''")
     if "plan" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'elite'")
+    if "signal_limit" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN signal_limit INTEGER NOT NULL DEFAULT 10")
     conn.commit()
     conn.close()
 
@@ -284,6 +286,28 @@ def _normalize_plan(plan, default="inicial"):
     raise ValueError("La modalidad no es válida.")
 
 
+def _normalize_signal_limit(value, default=DEFAULT_SIGNAL_LIMIT):
+    if value is None or str(value).strip() == "":
+        return default
+    try:
+        number = int(value)
+    except Exception:
+        raise ValueError("La cantidad de señales no es válida.")
+    if number < 1 or number > 500:
+        raise ValueError("La cantidad de señales debe estar entre 1 y 500.")
+    return number
+
+
+def _signal_limit_of(row):
+    try:
+        number = int(_row_get(row, "signal_limit") or DEFAULT_SIGNAL_LIMIT)
+    except Exception:
+        number = DEFAULT_SIGNAL_LIMIT
+    if number < 1 or number > 500:
+        return DEFAULT_SIGNAL_LIMIT
+    return number
+
+
 def _plan_of(row):
     if row is None:
         return "elite"
@@ -375,8 +399,8 @@ def _insert_user(conn, user):
         plan = "elite"
     conn.execute(
         """
-        INSERT INTO users (username, email, salt, hash, is_admin, active, verified, role, parent, portfolio, plan)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO users (username, email, salt, hash, is_admin, active, verified, role, parent, portfolio, plan, signal_limit)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             user["username"],
@@ -390,6 +414,7 @@ def _insert_user(conn, user):
             str(user.get("parent") or ""),
             str(user.get("portfolio") or ""),
             plan,
+            _normalize_signal_limit(user.get("signal_limit") or user.get("signalLimit"), DEFAULT_SIGNAL_LIMIT),
         ),
     )
 
@@ -516,6 +541,7 @@ def user_public(row):
         "parent": str(_row_get(row, "parent") or ""),
         "portfolio": str(_row_get(row, "portfolio") or ""),
         "plan": _plan_of(row),
+        "signalLimit": _signal_limit_of(row),
         "founder": _is_founder(row["username"]),
     }
 
@@ -771,6 +797,19 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 fields.append("plan = ?")
                 values.append(plan)
+            if "signalLimit" in body:
+                if not _is_owner(actor) or not _can_manage(actor, target):
+                    conn.close()
+                    self._json(403, {"error": "Solo un propietario puede cambiar la cantidad de señales."})
+                    return
+                try:
+                    signal_limit = _normalize_signal_limit(body.get("signalLimit"))
+                except ValueError as exc:
+                    conn.close()
+                    self._json(400, {"error": str(exc)})
+                    return
+                fields.append("signal_limit = ?")
+                values.append(signal_limit)
             if not fields and new_name is None:
                 conn.close()
                 self._json(400, {"error": "Usuario o estado no válido."})
@@ -880,26 +919,28 @@ class Handler(BaseHTTPRequestHandler):
             self._json(401, {"error": "Sesión caducada. Vuelve a iniciar sesión."})
             return
         plan = _plan_of(row)
+        limit = _signal_limit_of(row)
         if plan != "inicial":
-            self._json(200, {"ok": True, "plan": plan, "limited": False})
+            self._json(200, {"ok": True, "plan": plan, "limited": False, "limit": limit})
             return
         now = time.time()
         with _lock:
             recent = _quota_recent(row["username"], now)
-            if len(recent) >= QUOTA_LIMIT:
+            if len(recent) >= limit:
                 self._json(
                     429,
                     {
-                        "error": "Alcanzaste las 5 señales de tu modalidad Inicial.",
+                        "error": "Alcanzaste las %s señales de tu modalidad Inicial." % limit,
                         "retryAt": _iso(recent[0] + QUOTA_WINDOW),
                         "plan": "inicial",
+                        "limit": limit,
                     },
                 )
                 return
             recent.append(now)
             _save_user_quota(row["username"], recent)
             persist()
-        self._json(200, {"ok": True, "plan": "inicial", "limited": True, "remaining": QUOTA_LIMIT - len(recent)})
+        self._json(200, {"ok": True, "plan": "inicial", "limited": True, "limit": limit, "remaining": limit - len(recent)})
 
     def _login(self, body):
         username = (body.get("username") or "").strip()
@@ -941,6 +982,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 role = "user"
             plan = _normalize_plan(body.get("plan") or "inicial")
+            signal_limit = _normalize_signal_limit(body.get("signalLimit")) if _is_owner(actor) else DEFAULT_SIGNAL_LIMIT
         except ValueError as exc:
             self._json(400, {"error": str(exc)})
             return
@@ -961,10 +1003,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             conn.execute(
                 """
-                INSERT INTO users (username, email, salt, hash, is_admin, active, verified, role, parent, portfolio, plan)
-                VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?)
+                INSERT INTO users (username, email, salt, hash, is_admin, active, verified, role, parent, portfolio, plan, signal_limit)
+                VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?)
                 """,
-                (username, email, salt, _hash_password(password, salt), staff, role, parent, portfolio or "", plan),
+                (username, email, salt, _hash_password(password, salt), staff, role, parent, portfolio or "", plan, signal_limit),
             )
             conn.commit()
             row = conn.execute(
