@@ -197,7 +197,7 @@ def _load_activity():
 
 def _save_activity(events):
     with open(ACTIVITY_PATH, "w") as f:
-        json.dump(events[:2000], f)
+        json.dump(events, f)
 
 
 def _gh_headers():
